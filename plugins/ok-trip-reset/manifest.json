@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "id": "ok-trip-reset",
+  "name": "OK 触摸重置里程",
+  "version": "0.1.0",
+  "supported_system_versions": ["2995"],
+  "type": "daemon",
+  "enabled": true,
+  "autostart": false,
+  "entrypoint": "run.sh",
+  "cleanup_entrypoint": "cleanup.sh",
+  "ready": {"type": "file", "stable_sec": 1},
+  "restart": {"policy": "never", "max_retries": 0, "backoff_sec": []},
+  "start_timeout_sec": 30,
+  "stop_timeout_sec": 10,
+  "priority": 50
+}
