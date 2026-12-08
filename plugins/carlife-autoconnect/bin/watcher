@@ -1,0 +1,333 @@
+#!/bin/sh
+# CarLife 自动连接 watcher（BetterMEB 插件内的业务进程）
+#
+# 由 bin/manager 以子进程方式启动，前台运行；收到 TERM 时收掉抓包并退出。
+# 触发信号与判定逻辑沿用实车验证过的版本：
+#   capture 模式：手机发起时向车机热点广播 UDP <port>，最近 <offer_window> 秒内有广播即视为“正在发起”
+#   rsi 模式：没有抓包权限时的降级路径，用设备出现边沿触发（精度较差，见 README）
+#
+# 运行期文件：
+#   $PLUGIN_TMP_DIR/up        首次读到 CarLife 状态且触发方式可用后写入
+#   $PLUGIN_DATA_DIR/status   最近一次状态（key=value，供排查）
+set -u
+
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+RSI_SEND=${RSI_SEND:-/lge/app_ro/bin/rsi-send}
+RSI_SUB=${RSI_SUB:-/lge/app_ro/bin/rsi-subscribe}
+SVC=phoneconnectionmanager
+
+DATA=${PLUGIN_DATA_DIR:?PLUGIN_DATA_DIR 未设置}
+TMP=${PLUGIN_TMP_DIR:?PLUGIN_TMP_DIR 未设置}
+LOG=${PLUGIN_LOG_DIR:-$DATA/log}
+CFG=${PLUGIN_CONFIG:-$PLUGIN_DIR/config.json}
+. "$PLUGIN_DIR/bin/process"
+
+LOG_FILE="$LOG/watcher.log"
+UP="$TMP/up"
+STATE_FILE="$DATA/state.env"
+PCAP_LOG="$TMP/capture.log"
+PCAP_PROC="$DATA/processes/capture"
+RSI_PROC="$DATA/processes/rsi"
+
+# ---------- 配置：环境变量优先，其次 config.json ----------
+cfg() {
+    key=$1; def=$2
+    if [ -n "$CFG" ] && [ -r "$CFG" ]; then
+        v=$(sed -n "s/.*\"$key\"[[:space:]]*:[[:space:]]*\"\{0,1\}\([^\" ,}]*\).*/\1/p" "$CFG" | head -1)
+        [ -n "$v" ] && { echo "$v"; return; }
+    fi
+    echo "$def"
+}
+
+MODE=${TRIGGER_MODE:-$(cfg trigger_mode auto)}
+IFACE=${PCAP_IF:-$(cfg capture_interface wlap)}
+PORT=${CAPTURE_PORT:-$(cfg capture_port 7999)}
+OFFER_WINDOW=${OFFER_WINDOW:-$(cfg offer_window_sec 10)}
+INTERVAL=${POLL_INTERVAL:-$(cfg poll_interval_sec 2)}
+COOLDOWN=${COOLDOWN:-$(cfg cooldown_sec 15)}
+CONNECT_WAIT=${CONNECT_WAIT:-$(cfg connect_wait_sec 20)}
+SERVICE_TYPE=${SERVICE_TYPE:-$(cfg service_type baiduCarlife)}
+DEVICE_URI_OVERRIDE=${DEVICE_URI:-$(cfg device_uri "")}
+
+CAPTURING=0
+
+log() {
+    ts=$(date '+%Y-%m-%d %H:%M:%S')
+    printf '%s %s\n' "$ts" "$*" >>"$LOG_FILE" || return 1
+    sz=$(stat -c %s "$LOG_FILE" 2>/dev/null || echo 0)
+    if [ "$sz" -gt 262144 ]; then
+        mv -f "$LOG_FILE" "$LOG_FILE.1" 2>/dev/null || true
+    fi
+    return 0
+}
+
+# ---------- 配置校验 ----------
+in_range() {
+    case "$1" in ''|0*|*[!0-9]*) return 1 ;; esac
+    [ "${#1}" -le 5 ] && [ "$1" -ge "$2" ] && [ "$1" -le "$3" ]
+}
+
+valid_device_uri() {
+    case "$1" in /phoneconnectionmanager/devices/*) ;; *) return 1 ;; esac
+    case "${1#/phoneconnectionmanager/devices/}" in ''|*[!a-zA-Z0-9_-]*) return 1 ;; esac
+}
+
+validate_config() {
+    case "$MODE" in capture|rsi|auto) ;; *) return 1 ;; esac
+    case "$IFACE" in ''|-*|*[!a-zA-Z0-9_.:-]*) return 1 ;; esac
+    in_range "$PORT" 1 65535 && in_range "$OFFER_WINDOW" 1 120 &&
+        in_range "$INTERVAL" 1 10 && in_range "$COOLDOWN" 1 600 &&
+        in_range "$CONNECT_WAIT" 1 120 && [ "$SERVICE_TYPE" = baiduCarlife ] &&
+        { [ -z "$DEVICE_URI_OVERRIDE" ] || valid_device_uri "$DEVICE_URI_OVERRIDE"; }
+}
+
+# ---------- 抓包 ----------
+start_capture() {
+    CAPTURING=0
+    if managed_state "$PCAP_PROC"; then
+        pcap_size=$(stat -c %s "$PCAP_LOG" 2>/dev/null || echo 0)
+        if [ "$pcap_size" -le 65536 ]; then
+            CAPTURING=1
+            return 0
+        fi
+    fi
+    stop_managed "$PCAP_PROC" 1 || return 2
+    : >"$PCAP_LOG" || return 2
+    # -p：不进混杂模式（实测会把桥置成 PROMISC）
+    start_managed "$PCAP_PROC" tcpdump -i "$IFACE" -n -l -p "udp port $PORT" >>"$PCAP_LOG" || return 2
+    sleep 1
+    if managed_state "$PCAP_PROC"; then
+        CAPTURING=1
+        log "抓包已启动 iface=$IFACE port=$PORT pid=$managed_pid"
+        return 0
+    fi
+    stop_managed "$PCAP_PROC" 1 || return 2
+    return 1
+}
+
+phone_offering() {
+    [ -s "$PCAP_LOG" ] || return 1
+    mt=$(stat -c %Y "$PCAP_LOG" 2>/dev/null) || return 1
+    now=$(date +%s)
+    [ $((now - mt)) -le "$OFFER_WINDOW" ]
+}
+
+# ---------- RSI ----------
+snapshot() {
+    start_managed "$RSI_PROC" "$RSI_SUB" --interval 500 --autoSubscribe --pretty "/$SVC/$1" >"$2" || exit 1
+    sleep 1
+    stop_managed "$RSI_PROC" 0 || exit 1
+    [ -s "$2" ]
+}
+
+carlife_state() {
+    awk '
+        /"connectionState"[[:space:]]*:/ {
+            s = $0
+            sub(/.*"connectionState"[[:space:]]*:[[:space:]]*"/, "", s)
+            sub(/".*/, "", s)
+        }
+        /"type"[[:space:]]*:[[:space:]]*"baiduCarlifeWireless"/ { if (s != "") { print s; found = 1; exit } }
+        END { if (!found) print "unknown" }
+    ' "$1"
+}
+
+pick_carlife_device() {
+    awk '
+        /baiduCarlifeWireless/ { flag = 1 }
+        flag && /"uri"[[:space:]]*:/ && /devices/ {
+            line = $0
+            sub(/.*devices/, "", line)
+            gsub(/[\\\/",]/, "", line)
+            gsub(/[[:space:]]/, "", line)
+            if (line != "") { print "/phoneconnectionmanager/devices/" line; exit }
+        }
+    ' "$1" | head -1
+}
+
+count_connections() {
+    n=$(grep -c '"deviceToReplace"' "$1" 2>/dev/null)
+    [ -z "$n" ] && n=0
+    echo "$n"
+}
+
+save_state() {
+    {
+        echo "uri=${SAVED_URI:-}"
+        echo "mode=$MODE"
+        echo "last_present=${LAST_PRESENT:-0}"
+        echo "armed=${ARMED:-0}"
+    } >"$STATE_FILE.tmp.$$" 2>/dev/null && mv -f "$STATE_FILE.tmp.$$" "$STATE_FILE" 2>/dev/null
+    return 0
+}
+
+load_state() {
+    SAVED_URI=""; LAST_PRESENT=0; ARMED=0
+    [ -f "$STATE_FILE" ] || return 0
+    LAST_PRESENT=$(sed -n 's/^last_present=//p' "$STATE_FILE" | head -1)
+    ARMED=$(sed -n 's/^armed=//p' "$STATE_FILE" | head -1)
+    [ -z "$LAST_PRESENT" ] && LAST_PRESENT=0
+    [ -z "$ARMED" ] && ARMED=0
+    return 0
+}
+
+write_status() {
+    {
+        echo "state=$1"
+        echo "mode=$MODE"
+        echo "capturing=$CAPTURING"
+        echo "uri=${SAVED_URI:-}"
+        echo "updated=$(date -u +%FT%TZ)"
+    } >"$DATA/status.tmp.$$" 2>/dev/null && mv -f "$DATA/status.tmp.$$" "$DATA/status" 2>/dev/null
+    return 0
+}
+
+post_connect() {
+    uri=$1
+    body='{"device":"'"$uri"'","type":"connect","serviceType":"'"$SERVICE_TYPE"'"}'
+    log "发起连接 $uri"
+    rsi_out="$DATA/post.json"
+    start_managed "$RSI_PROC" "$RSI_SEND" post "/$SVC/connections" "$body" --pretty >"$rsi_out" 2>&1 || exit 1
+    post_remaining=5
+    while [ "$post_remaining" -gt 0 ] && managed_state "$RSI_PROC"; do
+        sleep 1
+        post_remaining=$((post_remaining - 1))
+    done
+    if managed_state "$RSI_PROC"; then
+        log '连接请求超时，随后重新读取连接状态'
+    fi
+    stop_managed "$RSI_PROC" 0 || exit 1
+    if grep -qi 'Forbidden\|Unauthorized' "$rsi_out"; then
+        log "POST 被拒（权限层）"; return 2
+    fi
+    saw=0; i=0
+    while [ "$i" -lt "$CONNECT_WAIT" ]; do
+        snapshot services "$TMP/svc.json" || break
+        st=$(carlife_state "$TMP/svc.json")
+        case "$st" in
+            connected) log "已 connected（t+${i}s）"; return 0 ;;
+            connecting) saw=1 ;;
+        esac
+        sleep 2; i=$((i + 2))
+    done
+    [ "$saw" = "1" ] && log "曾 connecting 未到 connected（手机侧未接管）" || log "未进入 connecting（最后 ${st:-unknown}）"
+    return 3
+}
+
+# ---------- 一轮 ----------
+STAMP="$DATA/last_attempt"
+tick() {
+    if [ "$MODE" != "rsi" ]; then
+        start_capture
+        case "$?" in
+            0) MODE=capture ;;
+            1) if [ "$MODE" = "capture" ]; then
+                   write_status unknown
+                   return 0
+               fi
+               log '抓包不可用，降级为 rsi 模式'
+               MODE=rsi ;;
+            *) exit 1 ;;
+        esac
+    fi
+
+    snapshot services "$TMP/svc0.json" || { write_status unknown; return 0; }
+    st0=$(carlife_state "$TMP/svc0.json")
+    case "$st0" in
+        connected|connecting|disconnected) ;;
+        *) write_status unknown; return 0 ;;
+    esac
+    if [ ! -s "$UP" ]; then
+        printf 'up pid=%s mode=%s\n' "$$" "$MODE" >"$UP.new" && mv -f "$UP.new" "$UP" || exit 1
+    fi
+
+    if [ "$st0" = "connected" ] || [ "$st0" = "connecting" ]; then
+        ARMED=0
+        write_status "$st0"
+        save_state
+        return 0
+    fi
+
+    # 设备 uri：每次取最新快照（设备的 UUID 实测跨重启会变，缓存不可信）
+    uri=""
+    [ -n "$DEVICE_URI_OVERRIDE" ] && uri=$DEVICE_URI_OVERRIDE
+    if [ -z "$uri" ]; then
+        if snapshot devices "$TMP/dev.json"; then
+            uri=$(pick_carlife_device "$TMP/dev.json")
+        else
+            uri=$SAVED_URI
+        fi
+    fi
+    if [ -n "$uri" ] && ! valid_device_uri "$uri"; then uri=""; fi
+    SAVED_URI=$uri
+
+    if [ "$MODE" = "capture" ]; then
+        if ! phone_offering; then
+            write_status "$st0"
+            save_state
+            return 0
+        fi
+    else
+        # rsi 降级：用设备出现边沿武装，避免用户手动断开后被反复重连
+        if [ -n "$uri" ]; then present=1; else present=0; fi
+        if [ "$present" = "1" ] && [ "$LAST_PRESENT" = "0" ]; then
+            ARMED=1
+            log "设备出现，武装（rsi 模式）"
+        fi
+        LAST_PRESENT=$present
+        if [ "$ARMED" != "1" ] || [ "$present" != "1" ]; then
+            write_status "$st0"
+            save_state
+            return 0
+        fi
+    fi
+
+    if [ -z "$uri" ]; then
+        log "手机在发起但 DCM 里没有设备（蓝牙未连？）"
+        write_status "$st0"
+        save_state
+        return 0
+    fi
+
+    now=$(date +%s)
+    if [ -f "$STAMP" ]; then
+        last=$(cat "$STAMP" 2>/dev/null || echo 0)
+        if [ $((now - last)) -lt "$COOLDOWN" ]; then
+            write_status "$st0"
+            save_state
+            return 0
+        fi
+    fi
+
+    if snapshot connections "$TMP/conn.json"; then
+        n=$(count_connections "$TMP/conn.json")
+        if [ "$n" -gt 0 ]; then
+            log "有 $n 个 connection 元素，本轮跳过"
+            write_status "$st0"
+            save_state
+            return 0
+        fi
+    fi
+
+    post_connect "$uri" && st0=connected
+    echo "$now" >"$STAMP" 2>/dev/null
+    [ "$MODE" = "rsi" ] && ARMED=0
+    write_status "$st0"
+    save_state
+    return 0
+}
+
+trap 'exit 0' TERM INT
+validate_config || { log '配置无效'; exit 1; }
+[ -x "$RSI_SUB" ] && [ -x "$RSI_SEND" ] || { log '缺少 RSI 工具'; exit 1; }
+
+log "启动 mode=$MODE iface=$IFACE port=$PORT interval=${INTERVAL}s cooldown=${COOLDOWN}s"
+load_state
+write_status starting
+
+while :; do
+    tick
+    sleep "$INTERVAL"
+done

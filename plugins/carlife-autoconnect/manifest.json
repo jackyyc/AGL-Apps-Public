@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "id": "carlife-autoconnect",
+  "name": "CarLife 自动连接",
+  "version": "0.1.1",
+  "supported_system_versions": ["2995"],
+  "type": "daemon",
+  "enabled": true,
+  "autostart": false,
+  "entrypoint": "run.sh",
+  "cleanup_entrypoint": "cleanup.sh",
+  "priority": 40,
+  "ready": { "type": "file", "stable_sec": 1 },
+  "restart": { "policy": "never", "max_retries": 0, "backoff_sec": [] },
+  "start_timeout_sec": 55,
+  "stop_timeout_sec": 25
+}

@@ -1,0 +1,11 @@
+{
+  "trigger_mode": "auto",
+  "capture_interface": "wlap",
+  "capture_port": 7999,
+  "offer_window_sec": 10,
+  "poll_interval_sec": 2,
+  "cooldown_sec": 15,
+  "connect_wait_sec": 20,
+  "service_type": "baiduCarlife",
+  "device_uri": ""
+}

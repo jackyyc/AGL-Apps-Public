@@ -1,0 +1,70 @@
+# Shared process bookkeeping for the manager and watcher (POSIX sh).
+# A child only execs its command after its identity is on disk.
+
+BOOT_ID=$(cat /proc/sys/kernel/random/boot_id) || exit 1
+[ -n "$BOOT_ID" ] || exit 1
+
+proc_identity() {
+    proc_stat=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
+    proc_fields=${proc_stat##*) }
+    printf '%s\n' "$proc_fields" | awk 'NF >= 20 { print $1, $20 }'
+}
+
+# Return 0 for the recorded live process, 1 for absent/stale, 2 if uncertain.
+managed_state() {
+    [ -e "$1" ] || return 1
+    read -r managed_pid managed_tick managed_boot <"$1" || return 2
+    case "$managed_pid:$managed_tick" in *[!0-9:]*|:*|*:) return 2 ;; esac
+    [ "$managed_pid" -gt 1 ] 2>/dev/null && [ -n "$managed_boot" ] || return 2
+    [ "$managed_boot" = "$BOOT_ID" ] || return 1
+    if ! managed_identity=$(proc_identity "$managed_pid") || [ -z "$managed_identity" ]; then
+        [ ! -d "/proc/$managed_pid" ] && return 1
+        return 2
+    fi
+    case "$managed_identity" in Z\ *|X\ *) return 1 ;; esac
+    [ "${managed_identity#* }" = "$managed_tick" ]
+}
+
+start_managed() {
+    child_record=$1
+    shift
+    sh -c '
+        record=$1
+        shift
+        for attempt in 1 2 3 4 5 6 7 8 9 10; do
+            if [ -s "$record" ] && read -r recorded_pid rest <"$record" && [ "$recorded_pid" = "$$" ]; then
+                exec "$@"
+            fi
+            sleep 0.2
+        done
+        exit 1
+    ' sh "$child_record" "$@" 9>&- &
+    child_pid=$!
+    child_identity=$(proc_identity "$child_pid") || return 1
+    child_tick=${child_identity#* }
+    [ -n "$child_tick" ] || return 1
+    printf '%s %s %s\n' "$child_pid" "$child_tick" "$BOOT_ID" >"$child_record.new" &&
+        mv -f "$child_record.new" "$child_record"
+}
+
+stop_managed() {
+    if managed_state "$1"; then
+        kill -TERM "$managed_pid" 2>/dev/null || :
+        stop_remaining=$((5 * $2 + 1))
+        while [ "$stop_remaining" -gt 0 ] && managed_state "$1"; do
+            sleep 0.2
+            stop_remaining=$((stop_remaining - 1))
+        done
+        if managed_state "$1"; then
+            kill -KILL "$managed_pid" 2>/dev/null || :
+            stop_remaining=5
+            while [ "$stop_remaining" -gt 0 ] && managed_state "$1"; do
+                sleep 0.2
+                stop_remaining=$((stop_remaining - 1))
+            done
+        fi
+    fi
+    # Never discard a record whose process could still be running.
+    managed_state "$1"
+    [ "$?" -eq 1 ] && rm -f "$1" "$1.new"
+}
