@@ -7,3 +7,4 @@ steering-key-enhance	Steering Key Enhance	操作增强	1.0.0	box	方向盘语音
 ok-trip-reset	OK 触摸重置里程	方向盘工具	0.1.0	trip	轻触方向盘 OK 后抬手，清零当前显示的里程统计。	由 jackyyc 提供，实车验证 ID.6 X 中国版 ICAS3 S2995（HCN1.1.134）。保留原厂 OK 短按，仅在车辆静止且显示「自启动起」或「累计」时清零；依赖已有 QNX 读取桥接，默认关闭自启。
 carlife-autoconnect	CarLife 自动连接	操作增强	0.1.1	box	手机发起无线 CarLife 后，车机自动连接。	作者 jackyyc。适配 ID.6 X S2995，需连接车机热点与蓝牙。默认关闭自启，BetterMEB 实车待验证。
 bench-console	控制台	界面增强	1.0.3	box	在应用网格加入控制台入口，USB 键盘输入命令并查看回显。	与红绿灯插件共存；纯运行时注入，停止后恢复；支持 3001，安装后需启动。
+favw-tencent-mycar-fix	腾讯我的车定位弹窗修复	导航联动	0.1.0	box	修复一汽大众 ID 微信发送地点后车机不弹窗。	作者 AlieZ777。仅适配 3001.01，一汽大众 ID.4 CROZZ 已验证；默认关闭自启，启停会重启导航，停止后恢复原厂；其他固件、休眠及长期运行未验证。

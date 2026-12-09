@@ -1,4 +1,5 @@
 name: Build and publish plugins
+run-name: "${{ github.event_name == 'pull_request' && format('Test and build PR #{0}', github.event.pull_request.number) || 'Build and publish plugins' }}"
 
 on:
   push:
@@ -233,6 +234,38 @@ jobs:
           retention-days: 14
           compression-level: 0
 
+  favw-tencent-mycar-fix:
+    name: Build Tencent My Car Popup Fix for SW3001
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Check package contract and shell entrypoints
+        run: |
+          python3 tools/plugin-release.py check-catalog
+          python3 -B -m unittest discover -s plugins/favw-tencent-mycar-fix/tests -v
+          for script in plugins/favw-tencent-mycar-fix/run.sh plugins/favw-tencent-mycar-fix/cleanup.sh plugins/favw-tencent-mycar-fix/manager/*.sh; do
+            sh -n "$script"
+          done
+      - name: Build and verify installable package
+        run: |
+          python3 -B plugins/favw-tencent-mycar-fix/build.py --output "$RUNNER_TEMP/mycar-build"
+          python3 -B plugins/favw-tencent-mycar-fix/verify_package.py "$RUNNER_TEMP/mycar-build/"*.tar.gz
+      - uses: actions/upload-artifact@v7
+        with:
+          name: favw-tencent-mycar-fix-sw3001
+          path: |
+            ${{ runner.temp }}/mycar-build/*.tar.gz
+            ${{ runner.temp }}/mycar-build/*.sha256
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
   ok-trip-reset:
     name: Build OK Trip Reset for SW2995
     runs-on: ubuntu-latest
@@ -342,7 +375,7 @@ jobs:
 
   publish:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
-    needs: [build, smartlight, nsport, carlife, steering, ok-trip-reset, carlife-autoconnect, bench-console]
+    needs: [build, smartlight, nsport, carlife, steering, ok-trip-reset, carlife-autoconnect, bench-console, favw-tencent-mycar-fix]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:

@@ -1,0 +1,16 @@
+{
+  "manifestVersion": 2,
+  "apiVersion": 2,
+  "id": "favw-tencent-mycar-fix",
+  "version": "0.1.0",
+  "type": "bettermeb",
+  "author": {
+    "name": "AlieZ777"
+  },
+  "supportedSystemVersions": [
+    "3001"
+  ],
+  "sha256": "9ca289885afe414347c716c7f3f7f22898dd713eba066443603bd146097bf567",
+  "downloadUrl": "https://api.github.com/repos/vw-id-headunit-lab/AGL-Apps-Public/contents/packages/favw-tencent-mycar-fix-0.1.0.tar.gz?ref=e9b1dc7dd35f9782eb75f05172f2f7d2c9856efe",
+  "releaseAssetId": 854368623
+}

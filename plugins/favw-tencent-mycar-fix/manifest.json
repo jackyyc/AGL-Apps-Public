@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "id": "favw-tencent-mycar-fix",
+  "name": "Tencent My Car Popup Fix",
+  "version": "0.1.0",
+  "supported_system_versions": [
+    "3001"
+  ],
+  "type": "daemon",
+  "enabled": true,
+  "autostart": false,
+  "entrypoint": "run.sh",
+  "cleanup_entrypoint": "cleanup.sh",
+  "ready": {
+    "type": "file",
+    "stable_sec": 2
+  },
+  "restart": {
+    "policy": "never",
+    "max_retries": 0,
+    "backoff_sec": []
+  },
+  "start_timeout_sec": 120,
+  "stop_timeout_sec": 150,
+  "priority": 50
+}
